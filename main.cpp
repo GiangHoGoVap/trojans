@@ -8,12 +8,54 @@
 
 using namespace std;
 
+struct EventAssignment {
+    int course_id;
+    int lecture_idx;
+    int timeslot;
+    int room_id;
+};
+
+using Domain = unordered_map<int, vector<EventAssignment>>;
+// key = event_id, value = list of feasible slots
+
+struct Penalty {
+    int room_capacity = 0;
+    int room_stability = 0;
+    int min_working_days = 0;
+    int curriculum_compactness = 0;
+
+    void reset() {
+        room_capacity = 0;
+        room_stability = 0;
+        min_working_days = 0;
+        curriculum_compactness = 0;
+    }
+
+    int total() const {
+        return room_capacity + room_stability + min_working_days + curriculum_compactness;
+    }
+
+    void print() const {
+        cout << "Penalties: "
+             << "Room Capacity: " << room_capacity << ", "
+             << "Min Working Days: " << min_working_days << ", "
+             << "Curriculum Compactness: " << curriculum_compactness << ", "
+             << "Room Stability: " << room_stability << endl; 
+    }
+};
+
 struct Individual {
     vector<int> chromosome; // Permutation of event_ids (0 .. total_events-1)
     int fitness = 0;
+    vector<EventAssignment> assignments; // Store assignments for easy access
+    Penalty pen;
 
     bool operator<(const Individual& other) const {
         return fitness < other.fitness;
+    }
+
+    void printPen() const {
+        pen.print();
     }
 };
 
@@ -32,20 +74,7 @@ Individual gen_random_individual(const Faculty& faculty) {
     return ind;
 }
 
-struct EventAssignment {
-    int course_id;
-    int lecture_idx;
-    int timeslot;
-    int room_id;
-};
-
-bool is_feasible(
-    const Faculty& faculty,
-    const vector<vector<bool>>& room_occupancy,
-    const vector<vector<bool>>& course_period_assigned,
-    const vector<vector<int>>& curriculum_period_lectures,
-    const EventAssignment& assignment) 
-{
+bool is_feasible(const Faculty& faculty, const vector<vector<bool>>& room_occupancy, const vector<vector<bool>>& course_period_assigned, const vector<vector<int>>& curriculum_period_lectures, const EventAssignment& assignment) {
     unsigned course_id = assignment.course_id;
     unsigned period = assignment.timeslot;
     unsigned room_id = assignment.room_id;
@@ -66,11 +95,125 @@ bool is_feasible(
     // 4. Unavailable
     if (!faculty.Available(course_id, period)) return false;
 
-    // 5. Room too small? (SOFT CONSTRAINT NOW: allow it)
     return true;
 }
 
-vector<EventAssignment> decode_individual(const Individual& ind, const Faculty& faculty) {
+// Helper function to extract course and lecture information from event_id
+pair<int, int> get_course_lecture_info(int event_id, const Faculty& faculty) {
+    int course_id, lecture_idx, cumulative = 0;
+    
+    for (unsigned i = 0; i < faculty.Courses(); ++i) {
+        int n_lectures = faculty.CourseVector(i).Lectures();
+        if (event_id < cumulative + n_lectures) {
+            course_id = i;
+            lecture_idx = event_id - cumulative;
+            return {course_id, lecture_idx};
+        }
+        cumulative += n_lectures;
+    }
+    
+    // Should never reach here if event_id is valid
+    return {-1, -1};
+}
+
+// Helper function to generate domain for a specific event
+vector<EventAssignment> generate_event_domain(int event_id, const Faculty& faculty, 
+    const vector<vector<bool>>& room_occupancy, 
+    const vector<vector<bool>>& course_period_assigned,
+    const vector<vector<int>>& curriculum_period_lectures) {
+    
+    vector<EventAssignment> event_domain;
+    auto [course_id, lecture_idx] = get_course_lecture_info(event_id, faculty);
+    
+    if (course_id == -1) return event_domain; // Invalid event_id
+    
+    for (int period = 0; period < faculty.Periods(); ++period) {
+        for (int room_id = 1; room_id <= faculty.Rooms(); ++room_id) {
+            EventAssignment assign = { course_id, lecture_idx, period, room_id };
+            if (is_feasible(faculty, room_occupancy, course_period_assigned, curriculum_period_lectures, assign)) {
+                event_domain.push_back(assign);
+            }
+        }
+    }
+    
+    return event_domain;
+}
+
+bool backtrack_assign(int index, Individual& ind, const Faculty& faculty, vector<EventAssignment>& assignments, vector<vector<bool>>& room_occupancy, vector<vector<bool>>& course_period_assigned, vector<vector<int>>& curriculum_period_lectures, Domain& domain) {
+    if (index == ind.chromosome.size()) return true;
+    int event_id = ind.chromosome[index];
+
+    // Generate domain for current event if not already generated
+    if (domain[event_id].empty()) {
+        domain[event_id] = generate_event_domain(event_id, faculty, room_occupancy, course_period_assigned, curriculum_period_lectures);
+        shuffle(domain[event_id].begin(), domain[event_id].end(), default_random_engine(rand()));
+    }
+    
+    for (const auto& chosen: domain[event_id]) {
+        assignments.push_back(chosen);
+        
+        room_occupancy[chosen.timeslot][chosen.room_id] = true;
+        course_period_assigned[chosen.course_id][chosen.timeslot] = true;
+
+        for (unsigned g = 0; g < faculty.Curricula(); ++g) {
+            if (faculty.CurriculumMember(chosen.course_id, g)) {
+                curriculum_period_lectures[g][chosen.timeslot]++;
+            }
+        }
+
+        // Forward Checking: Update domain of future events
+        unordered_map<int, vector<EventAssignment>> removed; // backup
+        bool valid = true;
+        for (int i = index + 1; i < ind.chromosome.size(); ++i) {
+            int next_event = ind.chromosome[i];
+            
+            // Generate domain for next_event if it doesn't exist
+            if (domain[next_event].empty()) {
+                domain[next_event] = generate_event_domain(next_event, faculty, room_occupancy, course_period_assigned, curriculum_period_lectures);
+            }
+            
+            vector<EventAssignment>& next_domain = domain[next_event];
+            vector<EventAssignment> new_domain;
+
+            for (const auto& assign : next_domain) {
+                if (is_feasible(faculty, room_occupancy, course_period_assigned, curriculum_period_lectures, assign)) {
+                    new_domain.push_back(assign);
+                }
+            }
+
+            if (new_domain.empty()) {
+                valid = false;
+                break;
+            }
+
+            removed[next_event] = std::move(next_domain); // backup old domain
+            domain[next_event] = std::move(new_domain);   // update domain
+        }
+        
+        if (valid && backtrack_assign(index + 1, ind, faculty, assignments, room_occupancy, course_period_assigned, curriculum_period_lectures, domain)) {
+            return true;
+        }
+
+        assignments.pop_back();
+        room_occupancy[chosen.timeslot][chosen.room_id] = false;
+        course_period_assigned[chosen.course_id][chosen.timeslot] = false;
+
+        for (unsigned g = 0; g < faculty.Curricula(); ++g) {
+            if (faculty.CurriculumMember(chosen.course_id, g)) {
+                curriculum_period_lectures[g][chosen.timeslot]--;
+            }
+        }
+
+        // Restore removed domains
+        for (const auto& [eid, old_domain] : removed) {
+            domain[eid] = old_domain;
+        }
+    }
+    return false;
+}
+
+// Clean version with pre-initialization
+vector<EventAssignment> decode_individual(Individual& ind, const Faculty& faculty) {
     vector<EventAssignment> assignments;
     int total_courses = faculty.Courses();
     int total_periods = faculty.Periods();
@@ -81,63 +224,26 @@ vector<EventAssignment> decode_individual(const Individual& ind, const Faculty& 
     vector<vector<bool>> room_occupancy(total_periods, vector<bool>(total_rooms + 1, false));
     vector<vector<bool>> course_period_assigned(total_courses, vector<bool>(total_periods, false));
     vector<vector<int>> curriculum_period_lectures(total_curricula, vector<int>(total_periods, 0));
-    vector<unordered_map<int, vector<int>>> curriculum_day_lectures(total_curricula);
-    // curriculum_day_lectures[g][day] = list of periods where curriculum g has a lecture on that day
 
-    unordered_map<unsigned, unordered_set<unsigned>> course_assigned_days;
-    unordered_map<unsigned, vector<int>> course_assigned_rooms;
-
-    int cumulative = 0;
+    Domain domain;
+    
+    // Pre-initialize domains for ALL events using initial empty state
     for (int event_id : ind.chromosome) {
-        // Map event_id to course and lecture index
-        int course_id = 0, lecture_idx = 0;
-        cumulative = 0;
-        for (unsigned i = 0; i < total_courses; ++i) {
-            int n_lectures = faculty.CourseVector(i).Lectures();
-            if (event_id < cumulative + n_lectures) {
-                course_id = i;
-                lecture_idx = event_id - cumulative;
-                break;
-            }
-            cumulative += n_lectures;
+        if (domain[event_id].empty()) {
+            domain[event_id] = generate_event_domain(event_id, faculty, room_occupancy, course_period_assigned, curriculum_period_lectures);
         }
+    }
 
-        bool assigned = false;
-
-        for (int period = 0; period < total_periods && !assigned; ++period) {
-            for (int room_id = 1; room_id <= total_rooms && !assigned; ++room_id) {
-                EventAssignment assign = {course_id, lecture_idx, period, room_id};
-                
-                if (is_feasible(faculty, room_occupancy, course_period_assigned, curriculum_period_lectures, assign)) {
-                    assignments.push_back(assign);
-
-                    room_occupancy[period][room_id] = true;
-                    course_period_assigned[course_id][period] = true;
-
-                    int day = period / faculty.PeriodsPerDay();
-                    course_assigned_days[course_id].insert(day);
-                    course_assigned_rooms[course_id].push_back(room_id);
-
-                    for (unsigned g = 0; g < total_curricula; ++g) {
-                        if (faculty.CurriculumMember(course_id, g)) {
-                            curriculum_period_lectures[g][period]++;
-                            curriculum_day_lectures[g][day].push_back(period);
-                        }
-                    }
-
-                    assigned = true;
-                }
-            }
-        }
+    if (!backtrack_assign(0, ind, faculty, assignments, room_occupancy, course_period_assigned, curriculum_period_lectures, domain)) {
+        cerr << "Failed to find valid full assignment for individual!\n";
     }
 
     return assignments;
 }
 
-int evaluate_fitness(const Individual& ind, const Faculty& faculty) {
+pair<int, vector<EventAssignment>> evaluate_fitness(Individual& ind, const Faculty& faculty) {
     auto assignments = decode_individual(ind, faculty);
 
-    int penalty = 0;
     int n_courses = faculty.Courses();
     int n_periods = faculty.Periods();
     int n_curricula = faculty.Curricula();
@@ -146,13 +252,15 @@ int evaluate_fitness(const Individual& ind, const Faculty& faculty) {
     vector<set<int>> course_days(n_courses);        // for Min Working Days
     vector<vector<int>> curriculum_periods(n_curricula, vector<int>(n_periods, 0));  // for Curriculum Compactness
 
+    ind.pen.reset();  // Reset penalties before calculating
+
     for (const auto& a : assignments) {
         if (a.timeslot == -1 || a.room_id == -1) continue;
 
         int n_students = faculty.CourseVector(a.course_id).Students();
         int cap = faculty.RoomVector(a.room_id).Capacity();
         if (n_students > cap) {
-            penalty += (n_students - cap);  // Room Capacity violation
+            ind.pen.room_capacity += (n_students - cap);  // Room Capacity violation
         }
 
         course_rooms[a.course_id].insert(a.room_id);  // Room Stability
@@ -168,29 +276,36 @@ int evaluate_fitness(const Individual& ind, const Faculty& faculty) {
 
     for (int c = 0; c < n_courses; ++c) {
         if (course_rooms[c].size() > 1) {
-            penalty += static_cast<int>(course_rooms[c].size()) - 1;  // Room Stability violation
+            ind.pen.room_stability += static_cast<int>(course_rooms[c].size()) - 1;  // Room Stability violation
         }
 
         int required_days = faculty.CourseVector(c).MinWorkingDays();
         int actual_days = static_cast<int>(course_days[c].size());
         if (actual_days < required_days) {
-            penalty += 5 * (required_days - actual_days);  // Min Working Days violation
+            ind.pen.min_working_days += 5 * (required_days - actual_days);  // Min Working Days violation
         }
     }
 
+    int ppd = faculty.PeriodsPerDay(); // periods per day
+
     for (int g = 0; g < n_curricula; ++g) {
         for (int p = 0; p < n_periods; ++p) {
-            if (curriculum_periods[g][p] == 1) {
-                bool left = (p > 0) && curriculum_periods[g][p - 1] > 0;
-                bool right = (p + 1 < n_periods) && curriculum_periods[g][p + 1] > 0;
+            if (curriculum_periods[g][p] > 0) {
+                bool is_first_in_day = (p % ppd == 0);
+                bool is_last_in_day = (p % ppd == ppd - 1);
+
+                bool left = (!is_first_in_day) && (curriculum_periods[g][p - 1] > 0);
+                bool right = (!is_last_in_day) && (p + 1 < n_periods) && (curriculum_periods[g][p + 1] > 0);
+
                 if (!left && !right) {
-                    penalty += 2;  // Isolated lecture
+                    ind.pen.curriculum_compactness += 2;
                 }
             }
         }
     }
 
-    return penalty;
+
+    return { ind.pen.total(), assignments };
 }
 
 // --- Crossover ---
@@ -264,27 +379,25 @@ int main(int argc, char* argv[]) {
     const int MAX_GENERATIONS = 100;
     const double CROSSOVER_RATE = 0.8;
     const double MUTATION_RATE = 0.1;
-    const bool USE_ELITISM = true;
-    const int ELITE_COUNT = 5;
+    const int ELITISM_COUNT = 3;
 
     vector<Individual> population(POP_SIZE);
 
     // Initialize population
     for (auto& ind : population) {
         ind = gen_random_individual(faculty);
-        ind.fitness = evaluate_fitness(ind, faculty);
+        tie(ind.fitness, ind.assignments) = evaluate_fitness(ind, faculty);
     }
 
     sort(population.begin(), population.end()); // Best first
 
+    Individual best_overall = population[0];
+
     for (int gen = 0; gen < MAX_GENERATIONS; ++gen) {
         vector<Individual> new_population;
 
-        // Elitism: carry over best individual
-        if (USE_ELITISM) {
-            for (int i = 0; i < ELITE_COUNT && i < population.size(); ++i) {
-                new_population.push_back(population[i]);
-            }
+        for (int i = 0; i < ELITISM_COUNT; ++i) {
+            new_population.push_back(population[i]);
         }
 
         // Generate rest of the population
@@ -294,7 +407,7 @@ int main(int argc, char* argv[]) {
 
             Individual child = order_crossover(parent1, parent2, CROSSOVER_RATE);
             swap_mutation(child, MUTATION_RATE);
-            child.fitness = evaluate_fitness(child, faculty);
+            tie(child.fitness, child.assignments) = evaluate_fitness(child, faculty);
 
             new_population.push_back(child);
         }
@@ -302,13 +415,15 @@ int main(int argc, char* argv[]) {
         population = std::move(new_population);
         sort(population.begin(), population.end());
 
+        if (population[0].fitness < best_overall.fitness) {
+            best_overall = population[0];
+        }
+
         // Print progress
-        cout << "Generation " << gen + 1 << ": Best fitness = " << population[0].fitness << endl;
+        cout << "Generation " << gen + 1 << ": Best fitness in this gen = " << population[0].fitness << endl;
     }
 
-    // Output best solution
-    const Individual& best = population[0];
-    cout << "\nBest solution found:\nFitness: " << best.fitness << endl;
+    cout << "\nBest solution found throughout generations:\nFitness: " << best_overall.fitness << endl;
 
     ofstream outfile("output/my_sol00.out");
     if (!outfile) {
@@ -316,8 +431,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    auto final_assignments = decode_individual(best, faculty);
-    for (const auto& a : final_assignments) {
+    best_overall.printPen();
+
+    // auto final_assignments = decode_individual(best_overall, faculty);
+    for (const auto& a : best_overall.assignments) {
         int day = a.timeslot / faculty.PeriodsPerDay();
         int day_period = a.timeslot % faculty.PeriodsPerDay();
         outfile << faculty.CourseVector(a.course_id).Name() << " " << faculty.RoomVector(a.room_id).Name() << " " << day << " " << day_period << "\n";
