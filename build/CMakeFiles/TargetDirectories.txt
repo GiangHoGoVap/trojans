@@ -1,0 +1,3 @@
+/Users/nguyenminhtam/Desktop/temo/build/CMakeFiles/main.dir
+/Users/nguyenminhtam/Desktop/temo/build/CMakeFiles/edit_cache.dir
+/Users/nguyenminhtam/Desktop/temo/build/CMakeFiles/rebuild_cache.dir
